@@ -1,14 +1,22 @@
-use std::{collections::VecDeque, num::NonZeroU32, time::Duration};
+use std::{collections::VecDeque, io::Cursor, num::NonZeroU32, time::Duration};
 
 use glam::{IVec2, UVec2, Vec2};
 use glow::{HasContext, NativeProgram};
 use glutin::{config::{ConfigTemplateBuilder, GlConfig}, context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext}, display::GlDisplay, surface::{GlSurface as _, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface}};
+use image::ImageReader;
 use winit::{application::ApplicationHandler, dpi::LogicalSize, event::{ElementState, TouchPhase, WindowEvent}, event_loop::EventLoop, keyboard::{NativeKeyCode, PhysicalKey}, platform::pump_events::{EventLoopExtPumpEvents, PumpStatus}, raw_window_handle::{HasDisplayHandle, HasWindowHandle}, window::{Fullscreen, Window, WindowAttributes}};
 
-use crate::{backend::{Backend, BackendError, RenderCmd, ShaderType}, err, event, graphics::{self, Rect}, key::{Key, MouseButton}, win::{self, WindowSize, WindowSpec}};
+use crate::{backend::{Backend, BackendError, RenderCmd, ShaderType}, err, event, graphics::{self, Rect}, id, key::{Key, MouseButton}, win::{self, WindowSize, WindowSpec}};
 
 const PRIMITIVE_VERT: &str = include_str!("../gl/primitive.vert");
 const PRIMITIVE_FRAG: &str = include_str!("../gl/primitive.frag");
+
+#[derive(Debug, Clone)]
+pub struct Texture {
+    pub native: glow::NativeTexture,
+    pub width: u32,
+    pub height: u32
+}
 
 #[derive(Debug)]
 pub struct WinitGlBackend {
@@ -28,9 +36,11 @@ pub struct WinitGlBackend {
 	pub viewport_width: u32,
 	pub viewport_height: u32,
 	pub occluded: bool,
-	pub col_loc: Option<glow::UniformLocation>,
 	pub res_loc: Option<glow::UniformLocation>,
+    pub use_tex_loc: Option<glow::UniformLocation>,
+    pub tex_loc: Option<glow::UniformLocation>,
 	pub vbo_cap: i32,
+    pub textures: indexmap::IndexMap<id::ImageId, Texture>,
 	rect_vertices: Vec<ColoredVertex>
 }
 
@@ -53,8 +63,10 @@ impl Default for WinitGlBackend {
 			viewport_width: 0,
 			viewport_height: 0,
 			occluded: false,
-			col_loc: None,
 			res_loc: None,
+            use_tex_loc: None,
+            tex_loc: None,
+            textures: indexmap::indexmap! {},
             rect_vertices: vec![],
 			vbo_cap: 0
 		}
@@ -62,9 +74,32 @@ impl Default for WinitGlBackend {
 }
 
 impl WinitGlBackend {
+    fn draw_pending_rects(
+        gl: &glow::Context,
+        rect_verts: &Vec<ColoredVertex>,
+        vbo_cap: &mut i32,
+        use_tex_loc: Option<&glow::UniformLocation>,
+    ) {
+        if rect_verts.is_empty() {
+            return;
+        }
+
+        unsafe {
+            let bytes: &[u8] = bytemuck::cast_slice(&rect_verts);
+
+            if bytes.len() as i32 > *vbo_cap {
+                *vbo_cap = bytes.len().next_power_of_two() as i32;
+                gl.buffer_data_size(glow::ARRAY_BUFFER, *vbo_cap, glow::DYNAMIC_DRAW);
+            }
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+            gl.uniform_1_i32(use_tex_loc, 0);
+            gl.draw_arrays(glow::TRIANGLES, 0, rect_verts.len() as i32);
+        }
+    }
+
 	/// MUST BE CALLED WITH A VALID GL CONTEXT OR PANIC
 	/// returns: (native vertex shader, native fragment shader)
-	fn compile_primitives(&self) -> err::Result<NativeProgram> {
+	fn compile_shader_program(&self, vert_src: &str, frag_src: &str) -> err::Result<NativeProgram> {
 		let gl = self.gl.as_ref().unwrap();
 
 		unsafe {
@@ -73,7 +108,7 @@ impl WinitGlBackend {
 				.create_shader(glow::VERTEX_SHADER)
 				.map_err(|desc| err::Error::Backend(BackendError::ShaderCompilationError(ShaderType::Vert, desc)))?;
 
-			gl.shader_source(vert, PRIMITIVE_VERT);
+			gl.shader_source(vert, vert_src);
 			gl.compile_shader(vert);
 
 			if !gl.get_shader_compile_status(vert) {
@@ -88,7 +123,7 @@ impl WinitGlBackend {
 				.create_shader(glow::FRAGMENT_SHADER)
 				.map_err(|desc| err::Error::Backend(BackendError::ShaderCompilationError(ShaderType::Frag, desc)))?;
 
-			gl.shader_source(frag, PRIMITIVE_FRAG);
+			gl.shader_source(frag, frag_src);
 			gl.compile_shader(frag);
 
 			if !gl.get_shader_compile_status(frag) {
@@ -135,7 +170,7 @@ impl WinitGlBackend {
 		let y2 = rect.b.y;
 
 		let colored = |x: f32, y: f32, color: &graphics::Color| {
-			ColoredVertex { pos: [x, y], color: [color.r as f32, color.g as f32, color.b as f32, color.a as f32] }
+			ColoredVertex { pos: [x, y], color: [color.r as f32, color.g as f32, color.b as f32, color.a as f32], uv: [0., 0.] }
 		};
 
 		[
@@ -147,13 +182,36 @@ impl WinitGlBackend {
 			colored(x1, y2, color)
 		]
 	}
+
+	fn verts_for_image<'a>(&self, rect: &'a Rect) -> [ColoredVertex; 6] {
+		let x1 = rect.a.x;
+		let y1 = rect.a.y;
+		let x2 = rect.b.x;
+		let y2 = rect.b.y;
+
+		let colored = |x: f32, y: f32, u: f32, v: f32| ColoredVertex {
+            pos: [x, y],
+            color: [1.0, 1.0, 1.0, 1.0],
+            uv: [u, v] 
+        };
+
+		[
+			colored(x1, y1, 0.0, 0.0),
+			colored(x2, y1, 1.0, 0.0),
+			colored(x2, y2, 1.0, 1.0),
+			colored(x1, y1, 0.0, 0.0),
+			colored(x2, y2, 1.0, 1.0),
+			colored(x1, y2, 0.0, 1.0)
+		]
+	}
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ColoredVertex {
 	pos: [f32; 2],
-	color: [f32; 4]
+	color: [f32; 4],
+    uv: [f32; 2]
 }
 
 impl ApplicationHandler for WinitGlBackend {
@@ -201,7 +259,7 @@ impl ApplicationHandler for WinitGlBackend {
 		let wind = win.window_handle().unwrap().as_raw();
 
 		// TODO: config
-		let api_pref = glutin::display::DisplayApiPreference::Egl;
+		let api_pref = glutin::display::DisplayApiPreference::Cgl;
 		let gl_disp = unsafe { glutin::display::Display::new(disp, api_pref).unwrap() };
 
 		let template = ConfigTemplateBuilder::new().with_alpha_size(8).build();
@@ -229,7 +287,7 @@ impl ApplicationHandler for WinitGlBackend {
 
 		self.gl_surface.as_ref().unwrap().set_swap_interval(self.gl_context.as_ref().unwrap(), SwapInterval::DontWait).unwrap();
 
-		let primitives = self.compile_primitives().unwrap();
+		let primitives = self.compile_shader_program(PRIMITIVE_VERT, PRIMITIVE_FRAG).unwrap();
 		self.primitives = Some(primitives);
 
 		self.vbo_cap = 0;
@@ -241,6 +299,8 @@ impl ApplicationHandler for WinitGlBackend {
 			gl.use_program(self.primitives);
 
 			self.res_loc = gl.get_uniform_location(primitives, "uRes");
+            self.use_tex_loc = gl.get_uniform_location(primitives, "uUseTex");
+            self.tex_loc = gl.get_uniform_location(primitives, "uTex");
 
 			self.viewport_width = inner_size.width;
 			self.viewport_height = inner_size.height;
@@ -264,16 +324,25 @@ impl ApplicationHandler for WinitGlBackend {
 
 			let stride = std::mem::size_of::<ColoredVertex>() as i32;
 
+            // pos
 			gl.enable_vertex_attrib_array(0);
 			gl.vertex_attrib_pointer_f32(
 				0, 2, glow::FLOAT, false, stride, 0,
 			);
 
+            // color
 			gl.enable_vertex_attrib_array(1);
 			gl.vertex_attrib_pointer_f32(
 				1, 4, glow::FLOAT, false, stride,
 				2 * std::mem::size_of::<f32>() as i32,
 			);
+
+            // uv
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(
+                2, 2, glow::FLOAT, false, stride, 
+                6 * std::mem::size_of::<f32>() as i32
+            );
 
 		}
     }
@@ -314,6 +383,8 @@ impl ApplicationHandler for WinitGlBackend {
 						self.viewport_height = h;
 
 						gl.viewport(0, 0, w as i32, h as i32);
+
+                        gl.uniform_2_f32(self.res_loc.as_ref(), self.viewport_width as f32, self.viewport_height as f32);
 					}
 				}
 				self.queued_events.push_back(
@@ -453,14 +524,109 @@ impl Backend for WinitGlBackend {
 
 						self.rect_vertices.extend_from_slice(&verts);
 					},
+                    RenderCmd::Image { rect, id, bytes } => {
+                        Self::draw_pending_rects(&gl, &self.rect_vertices, &mut self.vbo_cap, self.use_tex_loc.as_ref());
+                        self.rect_vertices.clear();
+
+                        let tex = match self.textures.get(id) {
+                            // clone inexpensive, Texture only contains u32-adjacent values
+                            Some(tex) => tex.clone(),
+                            None => {
+                                let decoded = ImageReader::new(Cursor::new(bytes))
+                                    .with_guessed_format()
+                                    .map_err(err::Error::ImageFormatGuess)?
+                                    .decode()
+                                    .map_err(err::Error::ImageLoad)?;
+
+                                let rgba = decoded.to_rgba8();
+
+                                let width = rgba.width();
+                                let height = rgba.height();
+                                let pixels = rgba.into_raw();
+
+                                let native = gl.create_texture()
+                                    .map_err(|e| err::Error::Backend(BackendError::TextureError(e)))?;
+
+                                gl.bind_texture(glow::TEXTURE_2D, Some(native));
+
+                                // TODO: make texture filtering a param (maybe?)
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_MIN_FILTER,
+                                    glow::NEAREST as i32
+                                );
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_MAG_FILTER,
+                                    glow::NEAREST as i32
+                                );
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_WRAP_T,
+                                    glow::CLAMP_TO_EDGE as i32
+                                );
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_WRAP_S,
+                                    glow::CLAMP_TO_EDGE as i32
+                                );
+
+                                gl.tex_image_2d(
+                                    glow::TEXTURE_2D,
+                                    0,
+                                    glow::RGBA8 as i32,
+                                    width as i32,
+                                    height as i32,
+                                    0,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelUnpackData::Slice(Some(&pixels))
+                                );
+
+                                let tex = Texture { width, height, native };
+
+                                self.textures.insert(id.clone(), tex.clone());
+
+                                tex
+                            }
+                        };
+
+                        let verts = self.verts_for_image(rect);
+                        let bytes: &[u8] = bytemuck::cast_slice(&verts);
+
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tex.native));
+
+                        gl.uniform_1_i32(self.use_tex_loc.as_ref(), 1);
+                        gl.uniform_1_i32(self.tex_loc.as_ref(), 0);
+
+                        gl.bind_vertex_array(self.vao);
+                        gl.bind_buffer(glow::ARRAY_BUFFER, self.vbo);
+
+                        gl.buffer_data_u8_slice(
+                            glow::ARRAY_BUFFER,
+                            bytes,
+                            glow::DYNAMIC_DRAW,
+                        );
+                        self.vbo_cap = bytes.len() as i32;
+
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                    },
 					RenderCmd::Text { text, pos, font, size, color } => {
 						// TODO: text
 					},
 					RenderCmd::Circle { origin, radius, color } => {
+                        // TODO: circle
 					},
 					RenderCmd::PushClip { area } => {
 						gl.enable(glow::SCISSOR_TEST);
-						gl.scissor(area.a.x as i32, area.a.y as i32, (area.b.x - area.a.x) as i32, (area.b.y - area.b.y) as i32);
+						gl.scissor(
+                            area.a.x as i32,
+                            area.a.y as i32,
+                            (area.b.x - area.a.x) as i32,
+                            (area.b.y - area.a.y) as i32
+                        );
 
 						self.clip_stack.push(area.clone());
 					},
@@ -468,20 +634,25 @@ impl Backend for WinitGlBackend {
 						let prev_clip = self.clip_stack.pop();
 
 						if let Some(clip) = prev_clip {
-							gl.scissor(clip.a.x as i32, clip.a.y as i32, (clip.b.x - clip.a.x) as i32, (clip.b.y - clip.b.y) as i32);
+							gl.scissor(
+                                clip.a.x as i32,
+                                clip.a.y as i32,
+                                (clip.b.x - clip.a.x) as i32,
+                                (clip.b.y - clip.b.y) as i32
+                            );
 						}
 					},
 				}
 			}
 
-			let bytes: &[u8] = bytemuck::cast_slice(&self.rect_vertices);
+            Self::draw_pending_rects(
+                &gl,
+                &self.rect_vertices,
+                &mut self.vbo_cap,
+                self.use_tex_loc.as_ref()
+            );
 
-			if bytes.len() as i32 > self.vbo_cap {
-				self.vbo_cap = bytes.len().next_power_of_two() as i32;
-				gl.buffer_data_size(glow::ARRAY_BUFFER, self.vbo_cap, glow::DYNAMIC_DRAW);
-			}
-			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-			gl.draw_arrays(glow::TRIANGLES, 0, self.rect_vertices.len() as i32);
+            self.rect_vertices.clear();
 		};
 
 		self.gl_surface

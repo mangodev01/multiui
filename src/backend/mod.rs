@@ -5,6 +5,7 @@ pub use null::*;
 pub use winit::*;
 
 use std::collections::VecDeque;
+use crate::render::*;
 use std::fmt;
 
 use crate::{err, event, graphics, id, win};
@@ -39,6 +40,7 @@ pub enum BackendError {
 	RenderError(String),
 	DestroyWindowError(String),
 	UnsupportedOperationError(String),
+    TextureError(String),
 	OtherError(String),
 }
 
@@ -56,6 +58,7 @@ impl fmt::Display for BackendError {
 			BackendError::UnsupportedOperationError(desc) => {
 				writeln!(f, "unsupported operation: {}", desc)
 			}
+            BackendError::TextureError(desc) => writeln!(f, "failed to create texture: {}", desc),
 			BackendError::OtherError(desc) => writeln!(f, "{}", desc),
 		}
 	}
@@ -74,47 +77,6 @@ impl std::error::Error for BackendError {
 		self.source()
 	}
 }
-
-#[derive(Debug, Clone)]
-pub enum RenderCmd {
-	Rect {
-		rect: graphics::Rect,
-		color: graphics::Color
-	},
-	Text {
-		/// the text itself
-		text: String,
-
-		/// text start position (top-left origin)
-		pos: glam::Vec2,
-
-		/// font id
-		font: id::FontId,
-
-		/// font size
-		size: f64,
-
-		/// font color
-		color: graphics::Color
-	},
-	// TODO: image
-	Circle {
-		/// origin of said circle
-		origin: glam::Vec2,
-
-		/// radius of the circle
-		radius: f64,
-
-		/// color of the circle
-		color: graphics::Color
-	},
-	PushClip {
-		area: graphics::Rect
-	},
-	PopClip,
-}
-
-pub type RenderQueue = VecDeque<RenderCmd>;
 
 /// graphics backend for multiui (handles platform-specific windowing and rendering)
 pub trait Backend {

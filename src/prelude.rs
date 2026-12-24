@@ -8,3 +8,4 @@ pub use crate::widget::*;
 pub use crate::id::*;
 pub use crate::drawlist::*;
 pub use crate::graphics::*;
+pub use crate::render::*;

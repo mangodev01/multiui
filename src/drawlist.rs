@@ -1,4 +1,6 @@
-use crate::{backend::RenderCmd, graphics::{Color, Rect, U8Color}, ui::Ui};
+use std::sync::Arc;
+
+use crate::{graphics::{Color, Rect, U8Color}, id, render::RenderCmd, ui::Ui};
 
 pub struct DrawList<'a> {
 	pub ui: &'a mut Ui
@@ -31,15 +33,29 @@ impl<'a> DrawList<'a> {
 		self
 	}
 
+    /// draw an image
+    pub fn image(&'a mut self, id: impl Into<id::ImageId>, bytes: &'a [u8], rect: Rect) -> &'a mut DrawList<'a> {
+        self.ui.render_queue.push_back(RenderCmd::Image { 
+            id: id.into(),
+            rect,
+            bytes: bytes.into()
+        });
+        self
+    }
+
 	/// whether or not the last drawn primitive is hovered with mouse
 	pub fn hovered(&'a self) -> bool {
 		let last_drawn = self.ui.render_queue.back();
 
 		if let Some(RenderCmd::Rect { rect, .. }) = last_drawn {
 			rect.contains(self.ui.mouse())
+        } else if let Some(RenderCmd::Image { rect, .. }) = last_drawn {
+			rect.contains(self.ui.mouse())
+		} else if let Some(RenderCmd::Circle { origin, radius, .. }) = last_drawn {
+            self.ui.mouse().distance_squared(*origin) as f64 <= radius * radius
 		} else {
-			false
-		}
+            false
+        }
 	}
 
 	// TODO: more

@@ -1,7 +1,5 @@
 use multiui::prelude::*;
 
-const RECT_COUNT: usize = 100_000;
-
 #[derive(Default, Debug, Clone)]
 pub struct BasicWindowApp;
 
@@ -16,26 +14,8 @@ impl App for BasicWindowApp {
 
 		//ui.add("btn", Button);
 
-		//ui.draw()
-		//	.hover_rect(Rect::from_start_and_size(0., 0., 100., 100.), Color::RED, Color::GREEN)
-		//	.hover_rect(Rect::from_start_and_size(120., 0., 100., 100.), Color::RED, Color::GREEN);
-        let cols = (RECT_COUNT as f32).sqrt().ceil() as usize;
-        let rows = RECT_COUNT.div_ceil(cols);
-
-        for (rect, col) in (0..RECT_COUNT)
-            .map(|i| {
-                let x = (i % cols) as f32 * (1920. / cols as f32);
-                let y = (i / cols) as f32 * (1080. / rows as f32);
-
-                (
-                    Rect::from_start_and_size(x, y, 3., 3.),
-                    Color::WHITE,
-                )
-            }) {
-
-            ui.draw()
-                .rect(rect, col);
-        }
+		ui.draw()
+            .image("parrot", include_bytes!("parrot.jpg"), Rect::from_start_and_size(0., 0., 120., 120.));
 	}
 
     fn destroy(&mut self) {
