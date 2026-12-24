@@ -43,6 +43,21 @@ impl<'a> DrawList<'a> {
         self
     }
 
+    /// draw some text 
+    ///
+    /// see also
+    /// - [`ui::Ui::define_font`]
+    pub fn text(&'a mut self, font_handle: id::FontHandle, pos: glam::Vec2, size: f64, color: Color, text: impl Into<String>) -> &'a mut DrawList<'a> {
+        self.ui.render_queue.push_back(RenderCmd::Text {
+            text: text.into(),
+            font_handle,
+            pos: pos,
+            size,
+            color,
+        });
+        self
+    }
+
 	/// whether or not the last drawn primitive is hovered with mouse
 	pub fn hovered(&'a self) -> bool {
 		let last_drawn = self.ui.render_queue.back();

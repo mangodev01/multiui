@@ -1,18 +1,28 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, io::Cursor, sync::Arc};
 
 use indexmap::IndexMap;
 
 use crate::{render::RenderQueue, drawlist::DrawList, graphics, id, key, widget};
 
-#[derive(Default)]
 pub struct Ui {
 	pub widgets: IndexMap<id::Id, Box<dyn widget::Widget>>,
 	pub render_queue: RenderQueue,
 	pub mouse_pos: glam::Vec2,
 	pub keys_down: HashSet<key::Key>,
+    last_font: id::FontHandle
 }
 
 impl Ui {
+    pub fn new() -> Self {
+        Self {
+            widgets: IndexMap::default(),
+            render_queue: RenderQueue::default(),
+            mouse_pos: glam::Vec2::new(-1., -1.),
+            keys_down: HashSet::default(),
+            last_font: id::FontHandle(-1)
+        }
+    }
+
 	pub fn add<W: widget::Widget + 'static>(&mut self, id: impl Into<id::Id>, widget: W) {
 		let id = id.into();
 
@@ -64,6 +74,18 @@ impl Ui {
 	pub fn draw<'a>(&'a mut self) -> DrawList<'a> {
 		DrawList { ui: self }
 	}
+
+    /// defines a font
+    pub fn define_font(&mut self, bytes: &[u8]) -> id::FontHandle {
+        // TODO: dont unwrap here, figure out a way to either propagate the error, or fallback to a
+        // different font
+        let font = fontdue::Font::from_bytes(
+            bytes,
+            fontdue::FontSettings::default()
+        ).unwrap();
+
+        self.last_font.next()
+    }
 
 	/// clear widgets
 	/// should only really be used internally after each frame, only call this if you know what

@@ -3,7 +3,7 @@ use crate::id;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum RenderCmd {
 	Rect {
 		rect: graphics::Rect,
@@ -21,14 +21,14 @@ pub enum RenderCmd {
 		/// text start position (top-left origin)
 		pos: glam::Vec2,
 
-		/// font id
-		font: id::FontId,
-
 		/// font size
 		size: f64,
 
 		/// font color
-		color: graphics::Color
+		color: graphics::Color,
+
+        /// handle to the font
+        font_handle: id::FontHandle
 	},
 	// TODO: image
 	Circle {
@@ -48,4 +48,3 @@ pub enum RenderCmd {
 }
 
 pub type RenderQueue = VecDeque<RenderCmd>;
-

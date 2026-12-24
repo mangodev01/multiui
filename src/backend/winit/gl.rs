@@ -613,7 +613,7 @@ impl Backend for WinitGlBackend {
                         gl.draw_arrays(glow::TRIANGLES, 0, 6);
                         gl.bind_texture(glow::TEXTURE_2D, None);
                     },
-					RenderCmd::Text { text, pos, font, size, color } => {
+					RenderCmd::Text { text, pos, font_handle, size, color } => {
 						// TODO: text
 					},
 					RenderCmd::Circle { origin, radius, color } => {

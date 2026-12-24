@@ -1,10 +1,13 @@
-use multiui::prelude::*;
+use multiui::{id, prelude::*};
 
 #[derive(Default, Debug, Clone)]
-pub struct BasicWindowApp;
+pub struct BasicWindowApp {
+    comic_sans: id::FontHandle
+}
 
 impl App for BasicWindowApp {
-    fn setup(&mut self, _ui: &mut Ui) {
+    fn setup(&mut self, ui: &mut Ui) {
+        self.comic_sans = ui.define_font(include_bytes!("comic_sans.ttf"));
 	}
 
     fn update(&mut self, ui: &mut Ui) {
@@ -15,7 +18,18 @@ impl App for BasicWindowApp {
 		//ui.add("btn", Button);
 
 		ui.draw()
-            .image("parrot", include_bytes!("parrot.jpg"), Rect::from_start_and_size(0., 0., 120., 120.));
+            .image(
+                "parrot",
+                include_bytes!("parrot.jpg"),
+                Rect::from_start_and_size(0., 0., 120., 120.)
+            )
+            .text(
+                self.comic_sans,
+                glam::Vec2::new(140., 0.),
+                16.,
+                Color::WHITE,
+                "hello world"
+            );
 	}
 
     fn destroy(&mut self) {

@@ -157,7 +157,7 @@ impl Window<backend::NullBackend> {
 			spec,
 			app: Box::new(app),
 			backend: backend::NullBackend::default(),
-			ui: ui::Ui::default(),
+			ui: ui::Ui::new(),
 			callbacks: vec![]
 		}
 	}
@@ -169,7 +169,7 @@ impl<B: backend::Backend> Window<B> {
 			spec,
 			app: Box::new(app),
 			backend,
-			ui: ui::Ui::default(),
+			ui: ui::Ui::new(),
 			callbacks: vec![]
 		}
 	}
