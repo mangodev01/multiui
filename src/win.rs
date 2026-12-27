@@ -144,7 +144,6 @@ pub struct Window<B: backend::Backend = backend::NullBackend> {
 	pub app: Box<dyn app::App>,
 	pub backend: B,
 	pub ui: ui::Ui,
-	callbacks: Vec<Box<dyn FnMut(&event::Event)>>,
 }
 
 impl Window<backend::NullBackend> {
@@ -158,7 +157,6 @@ impl Window<backend::NullBackend> {
 			app: Box::new(app),
 			backend: backend::NullBackend::default(),
 			ui: ui::Ui::new(),
-			callbacks: vec![]
 		}
 	}
 }
@@ -170,7 +168,6 @@ impl<B: backend::Backend> Window<B> {
 			app: Box::new(app),
 			backend,
 			ui: ui::Ui::new(),
-			callbacks: vec![]
 		}
 	}
 
@@ -186,16 +183,11 @@ impl<B: backend::Backend> Window<B> {
 		&self.spec
 	}
 
-	pub fn on<E: event::EventType>(&mut self, mut cb: impl FnMut(E::Args) + 'static) {
-		self.callbacks.push(Box::new(move |ev| {
-			if let Some(args) = E::extract(&ev) {
-				cb(args);
-			}
-		}));
+	pub fn on<E: event::EventType>(&mut self, cb: impl FnMut(E::Args) + 'static) {
+		self.ui.on::<E>(cb);
 	}
 
 	pub fn run(&mut self) -> err::Result<()> {
-		let callbacks = &mut self.callbacks;
 		let mut fps_start = Instant::now();
 		let mut frames = 0u64;
 		let mut next_frame = Instant::now();
@@ -221,11 +213,19 @@ impl<B: backend::Backend> Window<B> {
 						self.ui.set_key_up(key);
 					}
 
+					if let event::Event::CharTyped { .. } = ev {
+						if self.ui.keys_down.iter().any(|x| x.is_control_mod()) {
+							continue;
+						}
+					}
+
 					if matches!(ev, event::Event::ShouldClose) {
 						break 'main;
 					}
 
-					for cb in callbacks.iter_mut() {
+					self.app.event(&mut self.ui, &ev);
+
+					for cb in self.ui.callbacks.iter_mut() {
 						cb(&ev);
 					}
 				}
@@ -233,6 +233,10 @@ impl<B: backend::Backend> Window<B> {
 				debug_assert!(self.ui.render_queue.is_empty(), "rq wasnt cleared last frame");
 
 				self.app.update(&mut self.ui);
+
+				for (h, bytes) in std::mem::take(&mut self.ui.font_bytes) {
+					self.backend.define_font(h, &bytes);
+				}
 
 				self.backend.render(&self.ui.render_queue)?;
 

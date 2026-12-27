@@ -44,4 +44,6 @@ impl Backend for NullBackend {
 	fn dispatch_to_front(&mut self, ev: event::Event) {
 		self.queued_events.push_front(ev);
 	}
+
+	fn define_font(&mut self, handle: crate::id::FontHandle, bytes: &[u8]) {}
 }

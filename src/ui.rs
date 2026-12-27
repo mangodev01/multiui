@@ -2,14 +2,16 @@ use std::{collections::HashSet, io::Cursor, sync::Arc};
 
 use indexmap::IndexMap;
 
-use crate::{render::RenderQueue, drawlist::DrawList, graphics, id, key, widget};
+use crate::{drawlist::DrawList, event, graphics, id, key, render::RenderQueue, widget};
 
 pub struct Ui {
 	pub widgets: IndexMap<id::Id, Box<dyn widget::Widget>>,
 	pub render_queue: RenderQueue,
 	pub mouse_pos: glam::Vec2,
 	pub keys_down: HashSet<key::Key>,
-    last_font: id::FontHandle
+    pub(crate) last_font: id::FontHandle,
+	pub(crate) font_bytes: indexmap::IndexMap<id::FontHandle, Arc<[u8]>>,
+	pub(crate) callbacks: Vec<Box<dyn FnMut(&event::Event)>>,
 }
 
 impl Ui {
@@ -19,7 +21,9 @@ impl Ui {
             render_queue: RenderQueue::default(),
             mouse_pos: glam::Vec2::new(-1., -1.),
             keys_down: HashSet::default(),
-            last_font: id::FontHandle(-1)
+            last_font: id::FontHandle(-1),
+			font_bytes: indexmap::IndexMap::new(),
+			callbacks: vec![]
         }
     }
 
@@ -53,18 +57,21 @@ impl Ui {
 		rect.contains(self.mouse_pos)
 	}
 
-	/// returns whether or not key(s) is(are) currently held down
-	pub fn key(&self, key: impl Into<key::KeyCombo>) -> bool {
-		let combo = key.into();
+	/// returns whether or not a key combo is currently held down
+	///
+	/// example
+	/// ```rust
+	/// if ui.key(Key::Ctrl & Key::Q) {
+	///		std::process::exit(0);
+	/// }
+	/// ```
+	pub fn down(&self, key: impl Into<key::KeyCombo>) -> bool {
+		key.into().check(&self.keys_down)
+	}
 
-		match combo.mode {
-			key::ComboMode::Any => {
-				combo.keys.iter().any(|k| self.keys_down.contains(k))
-			},
-			key::ComboMode::All => {
-				combo.keys.iter().all(|k| self.keys_down.contains(k))
-			},
-		}
+	#[deprecated(note = "use down instead")]
+	pub fn key(&self, key: impl Into<key::KeyCombo>) -> bool {
+		self.down(key)
 	}
 
 	pub fn mouse(&self) -> glam::Vec2 {
@@ -72,20 +79,33 @@ impl Ui {
 	}
 
 	pub fn draw<'a>(&'a mut self) -> DrawList<'a> {
-		DrawList { ui: self }
+		DrawList { ui: self, last_text_end: glam::Vec2::ZERO }
 	}
 
     /// defines a font
     pub fn define_font(&mut self, bytes: &[u8]) -> id::FontHandle {
-        // TODO: dont unwrap here, figure out a way to either propagate the error, or fallback to a
-        // different font
-        let font = fontdue::Font::from_bytes(
-            bytes,
-            fontdue::FontSettings::default()
-        ).unwrap();
+		let handle = self.last_font.next();
 
-        self.last_font.next()
+		self.font_bytes.insert(handle, bytes.into());
+
+		handle
     }
+
+	/// register an event listener
+	///
+	/// example
+	/// ```rust
+	/// ui.on::<MouseDown>(|btn| {
+	///		println!("mouse button {btn:?} down");
+	/// });
+	/// ```
+	pub fn on<E: event::EventType>(&mut self, mut cb: impl FnMut(E::Args) + 'static) {
+		self.callbacks.push(Box::new(move |ev| {
+			if let Some(args) = E::extract(&ev) {
+				cb(args);
+			}
+		}));
+	}
 
 	/// clear widgets
 	/// should only really be used internally after each frame, only call this if you know what

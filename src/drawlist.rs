@@ -1,9 +1,8 @@
-use std::sync::Arc;
-
 use crate::{graphics::{Color, Rect, U8Color}, id, render::RenderCmd, ui::Ui};
 
 pub struct DrawList<'a> {
-	pub ui: &'a mut Ui
+	pub ui: &'a mut Ui,
+	pub(crate) last_text_end: glam::Vec2
 }
 
 impl<'a> DrawList<'a> {
@@ -55,8 +54,13 @@ impl<'a> DrawList<'a> {
             size,
             color,
         });
+
         self
     }
+
+	pub fn last_text_end(&self) -> glam::Vec2 {
+		self.last_text_end
+	}
 
 	/// whether or not the last drawn primitive is hovered with mouse
 	pub fn hovered(&'a self) -> bool {

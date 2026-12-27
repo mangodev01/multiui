@@ -2,14 +2,46 @@ use std::{collections::VecDeque, io::Cursor, num::NonZeroU32, time::Duration};
 
 use glam::{IVec2, UVec2, Vec2};
 use glow::{HasContext, NativeProgram};
-use glutin::{config::{ConfigTemplateBuilder, GlConfig}, context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext}, display::GlDisplay, surface::{GlSurface as _, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface}};
+use glutin::{config::{ConfigTemplateBuilder, GlConfig}, context::{ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext}, display::{DisplayApiPreference, GlDisplay}, surface::{GlSurface as _, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface}};
 use image::ImageReader;
+use indexmap::indexmap;
 use winit::{application::ApplicationHandler, dpi::LogicalSize, event::{ElementState, TouchPhase, WindowEvent}, event_loop::EventLoop, keyboard::{NativeKeyCode, PhysicalKey}, platform::pump_events::{EventLoopExtPumpEvents, PumpStatus}, raw_window_handle::{HasDisplayHandle, HasWindowHandle}, window::{Fullscreen, Window, WindowAttributes}};
 
 use crate::{backend::{Backend, BackendError, RenderCmd, ShaderType}, err, event, graphics::{self, Rect}, id, key::{Key, MouseButton}, win::{self, WindowSize, WindowSpec}};
 
 const PRIMITIVE_VERT: &str = include_str!("../gl/primitive.vert");
 const PRIMITIVE_FRAG: &str = include_str!("../gl/primitive.frag");
+
+const ATLAS_W: u32 = 4096;
+const ATLAS_H: u32 = 4096;
+
+const MIN_RASTER: f32 = 1.;
+const MAX_RASTER: f32 = 256.;
+
+#[allow(unused_variables)]
+fn choose_display_api(wind: winit::raw_window_handle::RawWindowHandle) -> DisplayApiPreference {
+	cfg_select! {
+		target_os = "windows" => DisplayApiPreference::Wgl(Some(wind)),
+		target_os = "macos" => DisplayApiPreference::Cgl,
+		_ => DisplayApiPreference::Egl
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphInfo {
+	uv: [f32; 4],
+	metrics: fontdue::Metrics
+}
+
+#[derive(Debug, Clone)]
+pub struct GlyphAtlas {
+	texture: glow::Texture,
+	x: u32,
+	y: u32,
+	/// height of tallest glyph in the current row
+	tallest_glyph_height: u32,
+	glyphs: indexmap::IndexMap<(id::FontHandle, char, u64), GlyphInfo>
+}
 
 #[derive(Debug, Clone)]
 pub struct Texture {
@@ -41,7 +73,10 @@ pub struct WinitGlBackend {
     pub tex_loc: Option<glow::UniformLocation>,
 	pub vbo_cap: i32,
     pub textures: indexmap::IndexMap<id::ImageId, Texture>,
-	rect_vertices: Vec<ColoredVertex>
+	pub fonts: indexmap::IndexMap<id::FontHandle, fontdue::Font>,
+	atlas: Option<GlyphAtlas>,
+	rect_vertices: Vec<ColoredVertex>,
+	text_vertices: Vec<ColoredVertex>
 }
 
 impl Default for WinitGlBackend {
@@ -67,18 +102,49 @@ impl Default for WinitGlBackend {
             use_tex_loc: None,
             tex_loc: None,
             textures: indexmap::indexmap! {},
+            fonts: indexmap::indexmap! {},
+			atlas: None,
             rect_vertices: vec![],
+			text_vertices: vec![],
 			vbo_cap: 0
 		}
     }
 }
 
 impl WinitGlBackend {
-    fn draw_pending_rects(
+	fn tex_filtering(&self) {
+		let gl = self.gl.as_ref().unwrap();
+
+		unsafe {
+			gl.tex_parameter_i32(
+				glow::TEXTURE_2D,
+				glow::TEXTURE_MIN_FILTER,
+				glow::NEAREST as i32
+			);
+			gl.tex_parameter_i32(
+				glow::TEXTURE_2D,
+				glow::TEXTURE_MAG_FILTER,
+				glow::NEAREST as i32
+			);
+			gl.tex_parameter_i32(
+				glow::TEXTURE_2D,
+				glow::TEXTURE_WRAP_T,
+				glow::CLAMP_TO_EDGE as i32
+			);
+			gl.tex_parameter_i32(
+				glow::TEXTURE_2D,
+				glow::TEXTURE_WRAP_S,
+				glow::CLAMP_TO_EDGE as i32
+			);
+		}
+	}
+
+    fn draw_verts(
         gl: &glow::Context,
         rect_verts: &Vec<ColoredVertex>,
         vbo_cap: &mut i32,
         use_tex_loc: Option<&glow::UniformLocation>,
+		textured: bool
     ) {
         if rect_verts.is_empty() {
             return;
@@ -92,7 +158,7 @@ impl WinitGlBackend {
                 gl.buffer_data_size(glow::ARRAY_BUFFER, *vbo_cap, glow::DYNAMIC_DRAW);
             }
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-            gl.uniform_1_i32(use_tex_loc, 0);
+            gl.uniform_1_i32(use_tex_loc, textured as i32);
             gl.draw_arrays(glow::TRIANGLES, 0, rect_verts.len() as i32);
         }
     }
@@ -259,7 +325,8 @@ impl ApplicationHandler for WinitGlBackend {
 		let wind = win.window_handle().unwrap().as_raw();
 
 		// TODO: config
-		let api_pref = glutin::display::DisplayApiPreference::Cgl;
+		let api_pref = choose_display_api(wind);
+
 		let gl_disp = unsafe { glutin::display::Display::new(disp, api_pref).unwrap() };
 
 		let template = ConfigTemplateBuilder::new().with_alpha_size(8).build();
@@ -344,6 +411,38 @@ impl ApplicationHandler for WinitGlBackend {
                 6 * std::mem::size_of::<f32>() as i32
             );
 
+
+			gl.enable(glow::BLEND);
+			gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+			let texture = gl.create_texture().unwrap();
+			gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+			gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+
+			let null = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+
+			gl.tex_image_2d(
+				glow::TEXTURE_2D,
+				0,
+				glow::R8 as i32,
+				ATLAS_W as i32,
+				ATLAS_H as i32,
+				0,
+				glow::RED,
+				glow::UNSIGNED_BYTE,
+				glow::PixelUnpackData::Slice(Some(&null))
+			);
+
+			self.tex_filtering();
+
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_R, glow::ONE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_G, glow::ONE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_B, glow::ONE as i32);
+			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
+
+			gl.bind_texture(glow::TEXTURE_2D, None);
+
+			self.atlas = Some(GlyphAtlas { texture, x: 0, y: 0, tallest_glyph_height: 0, glyphs: indexmap! {} });
 		}
     }
 
@@ -409,8 +508,18 @@ impl ApplicationHandler for WinitGlBackend {
 			WindowEvent::HoveredFileCancelled => self.queued_events.push_back(event::Event::HoveredFileCanceled),
 			WindowEvent::Focused(focused) => self.queued_events.push_back(if focused { event::Event::Focused } else { event::Event::LostFocus }),
 			WindowEvent::KeyboardInput { event, .. } => {
-				if event.repeat {
-					return;
+				//if event.repeat {
+				//	return;
+				//}
+
+				if event.state.is_pressed() && let Some(text) = event.text {
+					for char in text.chars() {
+						let char = if char == '\r' {
+							'\n'
+						} else { char };
+
+						self.queued_events.push_back(event::Event::CharTyped { char });
+					}
 				}
 
 				let keys = match event.physical_key {
@@ -525,7 +634,8 @@ impl Backend for WinitGlBackend {
 						self.rect_vertices.extend_from_slice(&verts);
 					},
                     RenderCmd::Image { rect, id, bytes } => {
-                        Self::draw_pending_rects(&gl, &self.rect_vertices, &mut self.vbo_cap, self.use_tex_loc.as_ref());
+                        Self::draw_verts(&gl, &self.rect_vertices, &mut self.vbo_cap, self.use_tex_loc.as_ref(), false);
+
                         self.rect_vertices.clear();
 
                         let tex = match self.textures.get(id) {
@@ -550,26 +660,7 @@ impl Backend for WinitGlBackend {
                                 gl.bind_texture(glow::TEXTURE_2D, Some(native));
 
                                 // TODO: make texture filtering a param (maybe?)
-                                gl.tex_parameter_i32(
-                                    glow::TEXTURE_2D,
-                                    glow::TEXTURE_MIN_FILTER,
-                                    glow::NEAREST as i32
-                                );
-                                gl.tex_parameter_i32(
-                                    glow::TEXTURE_2D,
-                                    glow::TEXTURE_MAG_FILTER,
-                                    glow::NEAREST as i32
-                                );
-                                gl.tex_parameter_i32(
-                                    glow::TEXTURE_2D,
-                                    glow::TEXTURE_WRAP_T,
-                                    glow::CLAMP_TO_EDGE as i32
-                                );
-                                gl.tex_parameter_i32(
-                                    glow::TEXTURE_2D,
-                                    glow::TEXTURE_WRAP_S,
-                                    glow::CLAMP_TO_EDGE as i32
-                                );
+								self.tex_filtering();
 
                                 gl.tex_image_2d(
                                     glow::TEXTURE_2D,
@@ -614,7 +705,106 @@ impl Backend for WinitGlBackend {
                         gl.bind_texture(glow::TEXTURE_2D, None);
                     },
 					RenderCmd::Text { text, pos, font_handle, size, color } => {
-						// TODO: text
+						let font = self.fonts.get(font_handle);
+
+						debug_assert!(font.is_some(), "font wasn't defined using `ui::Ui::define_font` before usage");
+
+						let Some(font) = font else {
+							// in release builds, ignore missing fonts and just not render the text
+							// TODO: maybe change this behavior to fallback to some default font(?)
+							continue;
+						};
+
+						let atlas = self.atlas.as_mut().unwrap();
+
+						let px = *size as f32;
+
+                        if !px.is_finite() || px <= 0.0 { continue; }
+
+                        let raster_px = 2f32
+                            .powf((px.log2() * 4.0).round() / 4.0)
+                            .clamp(MIN_RASTER, MAX_RASTER);
+
+                        let scale = px / raster_px;
+
+                        let lm = font.horizontal_line_metrics(raster_px);
+                        let ascent = lm.map(|m| m.ascent).unwrap_or(raster_px) * scale;
+                        let line_height = lm.map(|m| m.new_line_size).unwrap_or(raster_px * 1.2) * scale;
+						let mut cursor_y = pos.y + ascent;
+						let color = [color.r as f32, color.g as f32, color.b as f32, color.a as f32];
+						let mut cursor_x = pos.x;
+
+						self.text_vertices.clear();
+
+						for ch in text.chars() {
+							if ch == '\n' {
+								cursor_y += line_height;
+								cursor_x = pos.x;
+								continue;
+							}
+
+							let key = (font_handle.clone(), ch, size.to_bits());
+
+							let info = if let Some(g) = atlas.glyphs.get(&key) {
+								*g
+							} else {
+								let (metrics, bitmap) = font.rasterize(ch, px);
+								let mut uv = [0.0; 4];
+								let visible = metrics.width > 0 && metrics.height > 0;
+
+								if visible {
+									if atlas.x + metrics.width as u32 + 1 > ATLAS_W {
+										atlas.x = 0;
+										atlas.y += atlas.tallest_glyph_height + 1;
+										atlas.tallest_glyph_height = 0;
+									}
+
+									gl.bind_texture(glow::TEXTURE_2D, Some(atlas.texture));
+
+									gl.tex_sub_image_2d(
+										glow::TEXTURE_2D,
+										0,
+										atlas.x as i32,
+										atlas.y as i32,
+										metrics.width as i32,
+										metrics.height as i32,
+										glow::RED,
+										glow::UNSIGNED_BYTE,
+										glow::PixelUnpackData::Slice(Some(&bitmap))
+									);
+
+									uv = [
+										atlas.x as f32 / ATLAS_W as f32,
+										atlas.y as f32 / ATLAS_H as f32,
+										(atlas.x + metrics.width as u32) as f32 / ATLAS_W as f32,
+										(atlas.y + metrics.height as u32) as f32 / ATLAS_H as f32,
+									];
+
+									atlas.x += metrics.width as u32 + 1;
+									atlas.tallest_glyph_height = atlas.tallest_glyph_height.max(metrics.height as u32);
+								}
+
+								atlas.glyphs.insert(key, GlyphInfo { uv, metrics });
+
+								GlyphInfo { uv, metrics }
+							};
+
+							if info.metrics.width > 0 {
+								let x0 = (cursor_x + info.metrics.xmin as f32).round();
+								let y0 = (cursor_y - info.metrics.ymin as f32 - info.metrics.height as f32).round();
+								let (x1, y1) = (x0 + info.metrics.width as f32, y0 + info.metrics.height as f32);
+								let [u0, v0, u1, v1] = info.uv;
+
+								let v = |x: f32, y: f32, u: f32, v: f32| ColoredVertex { pos: [x, y], color, uv: [u, v] };
+
+								self.text_vertices.extend_from_slice(&[
+									v(x0, y0, u0, v0), v(x1, y0, u1, v0), v(x1, y1, u1, v1),
+									v(x0, y0, u0, v0), v(x1, y1, u1, v1), v(x0, y1, u0, v1)
+								]);
+							}
+
+							cursor_x += info.metrics.advance_width;
+						}
 					},
 					RenderCmd::Circle { origin, radius, color } => {
                         // TODO: circle
@@ -645,14 +835,29 @@ impl Backend for WinitGlBackend {
 				}
 			}
 
-            Self::draw_pending_rects(
+            Self::draw_verts(
                 &gl,
                 &self.rect_vertices,
                 &mut self.vbo_cap,
-                self.use_tex_loc.as_ref()
+                self.use_tex_loc.as_ref(),
+				false
             );
 
             self.rect_vertices.clear();
+
+			gl.active_texture(glow::TEXTURE0);
+			gl.bind_texture(glow::TEXTURE_2D, self.atlas.as_ref().map(|a| a.texture));
+			gl.uniform_1_i32(self.tex_loc.as_ref(), 0);
+
+			Self::draw_verts(
+				&gl,
+				&self.text_vertices,
+				&mut self.vbo_cap,
+				self.use_tex_loc.as_ref(),
+				true
+			);
+
+			self.text_vertices.clear();
 		};
 
 		self.gl_surface
@@ -699,5 +904,16 @@ impl Backend for WinitGlBackend {
 
 	fn is_running(&self) -> bool {
 		self.running
+	}
+
+	fn define_font(&mut self, handle: id::FontHandle, bytes: &[u8]) {
+        // TODO: dont unwrap here, figure out a way to either propagate the error, or fallback to a
+        // different font
+        let font = fontdue::Font::from_bytes(
+            bytes,
+            fontdue::FontSettings::default()
+        ).unwrap();
+
+		self.fonts.insert(handle, font);
 	}
 }

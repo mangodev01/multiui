@@ -2,7 +2,7 @@ pub type Id = String;
 pub type ImageId = String;
 
 /// handle to a font (doesn't contain the actual font data)
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct FontHandle(pub(crate) i64);
 
 impl FontHandle {

@@ -247,54 +247,89 @@ pub enum Key {
 }
 
 #[derive(Debug, Clone)]
-pub struct KeyCombo {
-	pub keys: HashSet<Key>,
-	pub mode: ComboMode
+pub enum KeyCombo {
+	Key(Key),
+	Any(Vec<KeyCombo>),
+	All(Vec<KeyCombo>)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ComboMode {
-	Any,
-	All
+impl KeyCombo {
+	fn any(a: KeyCombo, b: KeyCombo) -> KeyCombo {
+		let mut v = vec![];
+		for c in [a, b] {
+			match c {
+				KeyCombo::Any(inner) => v.extend(inner),
+
+				other => v.push(other)
+			}
+		}
+
+		KeyCombo::Any(v)
+	}
+
+	fn all(a: KeyCombo, b: KeyCombo) -> KeyCombo {
+		let mut v = vec![];
+		for c in [a, b] {
+			match c {
+				KeyCombo::All(inner) => v.extend(inner),
+
+				other => v.push(other)
+			}
+		}
+
+		KeyCombo::All(v)
+	}
+
+	pub(crate) fn check(&self, keys: &HashSet<Key>) -> bool {
+		match self {
+			KeyCombo::Key(key) => keys.contains(key),
+
+			KeyCombo::Any(combos) => {
+				combos.iter().any(|combo| combo.check(keys))
+			}
+
+			KeyCombo::All(combos) => {
+				combos.iter().all(|combo| combo.check(keys))
+			}
+		}
+	}
 }
 
 impl Into<KeyCombo> for Key {
-    fn into(self) -> KeyCombo {
-		let mut keys = HashSet::new();
-
-		keys.insert(self);
-
-		KeyCombo { keys, mode: ComboMode::Any }
-    }
+	fn into(self) -> KeyCombo {
+		KeyCombo::Key(self)
+	}
 }
 
-impl BitOr for Key {
-    type Output = KeyCombo;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-		let mut keys = HashSet::new();
-
-		keys.insert(self);
-		keys.insert(rhs);
-
-		KeyCombo { keys, mode: ComboMode::Any }
-    }
+impl<T: Into<KeyCombo>> BitOr<T> for Key {
+	type Output = KeyCombo;
+	fn bitor(self, rhs: T) -> Self::Output { KeyCombo::any(self.into(), rhs.into()) }
 }
 
-impl BitAnd for Key {
-    type Output = KeyCombo;
+impl<T: Into<KeyCombo>> BitOr<T> for KeyCombo {
+	type Output = KeyCombo;
+	fn bitor(self, rhs: T) -> Self::Output { KeyCombo::any(self.into(), rhs.into()) }
+}
 
-    fn bitand(self, rhs: Self) -> Self::Output {
-		let mut keys = HashSet::new();
+impl<T: Into<KeyCombo>> BitAnd<T> for Key {
+	type Output = KeyCombo;
+	fn bitand(self, rhs: T) -> Self::Output { KeyCombo::all(self.into(), rhs.into()) }
+}
 
-		keys.insert(self);
-		keys.insert(rhs);
-
-		KeyCombo { keys, mode: ComboMode::All }
-    }
+impl<T: Into<KeyCombo>> BitAnd<T> for KeyCombo {
+	type Output = KeyCombo;
+	fn bitand(self, rhs: T) -> Self::Output { KeyCombo::all(self.into(), rhs.into()) }
 }
 
 impl Key {
+	/// whether or not it is a CONTROL modifier key
+	pub fn is_control_mod(&self) -> bool {
+		match self {
+			Self::LeftCtrl | Self::LeftSuper | Self::LeftHyper | Self::LeftAlt | Self::LeftMeta | Self::RightCtrl | Self::RightSuper | Self::RightHyper | Self::RightAlt | Self::RightMeta | Self::Fn | Self::Hyper | Self::Meta | Self::Super | Self::Ctrl => true,
+			_ => false
+		}
+	}
+
 	pub fn from_xkb_native(keysym: u32) -> Option<Vec<Self>> {
 		match keysym {
 			_ => None
@@ -424,8 +459,8 @@ impl Key {
 			0x91 => Some(vec![Self::ScrollLock]),
 			0xA0 => Some(vec![Self::LeftShift]),
 			0xA1 => Some(vec![Self::RightShift]),
-			0xA2 => Some(vec![Self::LeftCtrl]),
-			0xA3 => Some(vec![Self::RightCtrl]),
+			0xA2 => Some(vec![Self::LeftCtrl, Self::Ctrl]),
+			0xA3 => Some(vec![Self::RightCtrl, Self::Ctrl]),
 			0xA4 => Some(vec![Self::LeftMenu]),
 			0xA5 => Some(vec![Self::RightMenu]),
 			0xA6 => Some(vec![Self::BrowserBack]),
@@ -570,10 +605,10 @@ impl Key {
 			0x38 => Some(vec![Self::Shift]),
 			0x39 => Some(vec![Self::CapsLock]),
 			0x3A => Some(vec![Self::LeftAlt]),
-			0x3B => Some(vec![Self::LeftCtrl]),
-			0x3C => Some(vec![Self::RightShift]),
+			0x3B => Some(vec![Self::LeftCtrl, Self::Ctrl]),
+			0x3C => Some(vec![Self::RightShift, Self::Ctrl]),
 			0x3D => Some(vec![Self::RightAlt]),
-			0x3E => Some(vec![Self::RightCtrl]),
+			0x3E => Some(vec![Self::RightCtrl, Self::Ctrl]),
 			0x3F => Some(vec![Self::Fn]),
 			0x40 => Some(vec![Self::F17]),
 			0x48 => Some(vec![Self::VolumeUp]),
@@ -732,8 +767,8 @@ impl Key {
 			110 => Some(vec![Self::ControllerMode]),
 			111 => Some(vec![Self::Esc]),
 			112 => Some(vec![Self::Backspace]),
-			113 => Some(vec![Self::LeftCtrl]),
-			114 => Some(vec![Self::RightCtrl]),
+			113 => Some(vec![Self::LeftCtrl, Self::Ctrl]),
+			114 => Some(vec![Self::RightCtrl, Self::Ctrl]),
 			115 => Some(vec![Self::CapsLock]),
 			116 => Some(vec![Self::ScrollLock]),
 			117 => Some(vec![Self::LeftMeta]),
@@ -1021,8 +1056,8 @@ impl Key {
 			KeyCode::Backspace => Some(vec![Self::Backspace]),
 			KeyCode::CapsLock => Some(vec![Self::CapsLock]),
 			KeyCode::ContextMenu => Some(vec![Self::Menu]),
-			KeyCode::ControlLeft => Some(vec![Self::LeftCtrl]),
-			KeyCode::ControlRight => Some(vec![Self::RightCtrl]),
+			KeyCode::ControlLeft => Some(vec![Self::LeftCtrl, Self::Ctrl]),
+			KeyCode::ControlRight => Some(vec![Self::RightCtrl, Self::Ctrl]),
 			KeyCode::Enter => Some(vec![Self::Enter]),
 			KeyCode::SuperLeft => Some(vec![Self::LeftSuper]),
 			KeyCode::SuperRight => Some(vec![Self::RightSuper]),

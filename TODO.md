@@ -8,5 +8,5 @@
 # drawlist api
 - [x] basic colored rect
 - [x] image
+- [x] text
 - [ ] circle
-- [ ] text

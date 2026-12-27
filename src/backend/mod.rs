@@ -100,4 +100,7 @@ pub trait Backend {
 
 	/// whether or not the application should be running
 	fn is_running(&self) -> bool;
+
+	/// loads a font to be later used by RenderCmd::Text
+	fn define_font(&mut self, handle: id::FontHandle, bytes: &[u8]);
 }
